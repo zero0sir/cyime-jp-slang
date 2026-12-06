@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.1
+-- 日语流行语联想插件 v0.2.2
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -10,8 +10,8 @@
 
 local plugin = {}
 
-local DEFAULT_DICT_URL = "https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.tsv"
-local FALLBACK_DICT_URL = "https://cdn.jsdelivr.net/gh/zero0sir/jp-slang-dict@main/slang.tsv"
+local DEFAULT_DICT_URL = "https://cdn.jsdelivr.net/gh/zero0sir/jp-slang-dict@main/slang.tsv"
+local FALLBACK_DICT_URL = "https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.tsv"
 local COMMENT = "流行語"
 local MAX_SURFACES = 2
 local MAX_PREFIX = 2
@@ -239,15 +239,18 @@ end
 
 -- ---------- 设置与在线更新 ----------
 
+local OLD_DEFAULTS = {
+  ["https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.tsv"] = true,
+}
 local function currentDictUrl()
   local u = host.config.get("dictUrl")
-  if u == nil or u == "" or u:find("slang%.json") then return DEFAULT_DICT_URL end
+  if u == nil or u == "" or u:find("slang%.json") or OLD_DEFAULTS[u] then return DEFAULT_DICT_URL end
   return u
 end
 
 function plugin.getSettingsSchema()
   local u = host.config.get("dictUrl")
-  if u == nil or u:find("slang%.json") then
+  if u == nil or u:find("slang%.json") or OLD_DEFAULTS[u] then
     host.config.set("dictUrl", DEFAULT_DICT_URL)
   end
   -- 契约（LuaPluginContract）：getSettingsSchema 返回 UiNode 数组，
@@ -308,7 +311,7 @@ function plugin.updateDict()
       end
       lastErr = "词库格式校验未通过"
     else
-      lastErr = err or (resp and ("HTTP " .. tostring(resp.status))) or "网络请求失败"
+      lastErr = err or (resp and ("HTTP " .. tostring(resp.status))) or "网络请求失败（若备用源被拦：其域名需先在上方地址栏填入并保存授权）"
     end
   end
   return "更新失败（旧词库已保留）：" .. tostring(lastErr)
