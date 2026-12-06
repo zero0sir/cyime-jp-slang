@@ -1,159 +1,316 @@
--- 日语流行语联想插件 v0.1.3
---
--- 原理（已用探针插件在日语 azooKey 模式下实测通过）：
---   candidate_transform 在候选渲染前被宿主同步调用（15ms 硬超时），
---   所以这里只查内存词表：内置词表 + 设置页联网更新回来的远程词表（存 host.config）。
---   命中就把流行语表记塞到候选第一位，其余引擎候选原样保留。
---   联网只发生在设置页点「更新在线词库」时，不在打字路径上。
---
--- 在线词库 JSON 格式：对象，键=平假名读音，值=表记。
---   例：{"どぱがき":"ドパガキ","かえるか":"蛙化"}
+-- 日语流行语联想插件 v0.2.0
+-- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
+--  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
+--  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
+--     整表 JSON 解码有 15ms 超时/熔断风险）；查表只在 1~3KB 的单个分片里做字面搜索。
+--  3) 完全让位：引擎候选里已有的表记，插件不再插入，不干预引擎排序
+--     （实测 azooKey 不会从插件直出候选学习，插件只填引擎的空缺）。
+--  4) 受控前缀联想：无精确命中时才触发，纯假名且 >=2 字，结果插在引擎前两名之后、上限 2 条。
+--  5) 更新带校验：格式或条数不达标绝不覆盖旧词库；主源失败自动切备用 CDN 源。
 
 local plugin = {}
 
--- ================= 内置词表（读音 -> 表记） =================
+local DEFAULT_DICT_URL = "https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.tsv"
+local FALLBACK_DICT_URL = "https://cdn.jsdelivr.net/gh/zero0sir/jp-slang-dict@main/slang.tsv"
+local COMMENT = "流行語"
+local MAX_SURFACES = 2
+local MAX_PREFIX = 2
+
+-- 内置精选词表：值可为字符串或表记数组（已按正式度离线排序）
 local BUILTIN = {
   ["どぱがき"] = "ドパガキ",
-  ["どーぱみん"] = "ドーパミン",
   ["かえるか"] = "蛙化",
-  ["へびか"] = "蛇化",
+  ["へびか"] = "蛇化", -- 注：azooKey 已原生收录，运行时由让位规则自动跳过，保留作兜底
   ["いんきゃ"] = "陰キャ",
   ["ようきゃ"] = "陽キャ",
-  ["りあじゅう"] = "リア充",
-  ["えもい"] = "エモい",
-  ["ばずる"] = "バズる",
-  ["ちるい"] = "チルい",
-  ["ぐぐる"] = "ググる",
-  ["たぴる"] = "タピる",
-  ["わろた"] = "ワロタ",
-  ["くさ"] = "草",
-  ["かみかい"] = "神回",
-  ["おし"] = "推し",
   ["おしかつ"] = "推し活",
-  ["とうとい"] = "尊い",
-  ["がちこい"] = "ガチ恋",
-  ["どうたんきょひ"] = "同担拒否",
-  ["ゆめじょし"] = "夢女子",
-  ["じらいけい"] = "地雷系",
-  ["りょうさんがた"] = "量産型",
-  ["かいわい"] = "界隈",
-  ["ちーぎゅう"] = "チー牛",
-  ["のうじる"] = "脳汁",
+  ["おしへん"] = "推し変",
   ["てえてえ"] = "てぇてぇ",
-  ["なあぜなあぜ"] = "なぁぜなぁぜ",
-  ["まじまんじ"] = "マジ卍",
-  ["めんへら"] = "メンヘラ",
-  ["やみかわ"] = "病みかわ",
-  ["むりげー"] = "無理ゲー",
-  ["きしょい"] = "キショい",
-  ["えぐい"] = "エグい",
-  ["ひよってる"] = "ヒヨってる",
   ["ぴえん"] = "ぴえん🥺",
-  ["きゅん"] = "キュン",
+  ["かいわい"] = "界隈",
+  ["がちぜい"] = "ガチ勢",
+  ["ばずる"] = "バズる",
+  ["えもい"] = "エモい",
+  ["きゅんです"] = "きゅんです",
+  ["おぢさん"] = "おぢさん",
+  ["ちゅきちゅき"] = "ちゅきちゅき",
+  ["ぬいかつ"] = "ぬい活",
+  ["りあじゅう"] = "リア充",
+  ["ぼっち"] = "ぼっち",
+  ["つんだく"] = "積読",
+  ["おとなかい"] = "大人買い",
+  ["ひきにーと"] = "ヒキニート",
+  ["めろい"] = "メロい",
+  ["くさはえる"] = "草生える",
+  ["おはようございまーす"] = "おはようございまーす",
+  ["やばい"] = "ヤバい",
+  ["まじまんじ"] = "マジ卍",
+  ["あげみざわ"] = "あげみざわ",
+  ["りょ"] = "りょ",
+  ["おけまる"] = "おけまる",
+  ["きまず"] = "気まず",
+  ["すこ"] = "すこ",
+  ["よき"] = "良き",
+  ["わかりみ"] = "わかりみ",
+  ["つらみ"] = "つらみ",
+  ["ねむみ"] = "ねむみ",
+  ["しかかたん"] = "鹿ヶ谷たん",
+  ["とぅいんくる"] = "トゥインクル",
 }
 
--- ================= 远程词表（懒加载，会话内缓存） =================
-local remoteCache = nil
-local function loadRemote()
-  if remoteCache ~= nil then return remoteCache end
-  remoteCache = {}
-  if host ~= nil and host.config ~= nil and host.json ~= nil then
-    local ok, raw = pcall(function() return host.config.get("remoteDict") end)
-    if ok and type(raw) == "string" and raw ~= "" then
-      local ok2, data = pcall(function() return host.json.decode(raw) end)
-      if ok2 and type(data) == "table" then remoteCache = data end
-    end
-  end
-  return remoteCache
+-- ---------- 工具 ----------
+
+local function surfacesOf(v)
+  if v == nil then return nil end
+  if type(v) == "table" then return v end
+  return { v }
 end
 
-local DEFAULT_URL = "https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.json"
+local function firstKana(s) return s:sub(1, 3) end
 
--- 返回表记列表：内置与在线词库都有且表记不同时两个都出（内置在前），用户自己选
-local function lookupList(reading)
+-- 纯假名判断：假名 UTF-8 全部 >= 0x80；含任何 ASCII 字节（含未闭合罗马字）即否
+local function isPureKana(s)
+  for i = 1, #s do
+    if s:byte(i) < 128 then return false end
+  end
+  return #s >= 3 and s:byte(1) == 0xE3
+end
+
+-- ---------- 在线词库（分片 TSV） ----------
+
+local shardCache = {}   -- kana -> shard 原文
+local shardCacheN = 0
+
+local function getShard(kana)
+  local s = shardCache[kana]
+  if s ~= nil then return s end
+  local v = host.config.get("d:" .. kana)
+  if v == nil or v == "" then return nil end
+  if shardCacheN >= 16 then shardCache = {}; shardCacheN = 0 end
+  shardCache[kana] = v
+  shardCacheN = shardCacheN + 1
+  return v
+end
+
+-- 在分片原文里按行首字面查找 reading，返回其表记数组或 nil
+local function shardLookup(shard, reading)
+  local hay = "\n" .. shard
+  local pos = hay:find("\n" .. reading .. "\t", 1, true)
+  if not pos then return nil end
+  local start = pos + #reading + 2
+  local nl = hay:find("\n", start, true)
+  local rest = nl and hay:sub(start, nl - 1) or hay:sub(start)
   local out = {}
-  local b = BUILTIN[reading]
-  if b ~= nil then out[#out + 1] = b end
-  local remote = loadRemote()
-  local v = remote[reading]
-  if type(v) == "string" and v ~= "" and v ~= b then out[#out + 1] = v end
+  for surf in rest:gmatch("[^\t]+") do out[#out + 1] = surf end
   return out
 end
 
--- ================= 候选变换（打字热路径，只查内存） =================
-function plugin.transformCandidates(request)
-  if type(request) ~= "table" then return nil end
-  local input = request.input_text or ""
-  local preedit = (request.preedit or ""):gsub("'", ""):gsub(" ", "")
-  local surfaces = {}
-  if input ~= "" then surfaces = lookupList(input) end
-  if #surfaces == 0 and preedit ~= "" and preedit ~= input then
-    surfaces = lookupList(preedit)
-  end
-  if #surfaces == 0 then return nil end
-  local isPluginSurface = {}
-  local out = {}
-  for _, surface in ipairs(surfaces) do
-    out[#out + 1] = { text = surface, comment = "流行語" }
-    isPluginSurface[surface] = true
-  end
-  local cands = request.candidates or {}
-  for i = 1, #cands do
-    if #out >= 20 then break end
-    -- 引擎候选里已有同名表记就不重复引用，避免候选栏出现两条一样的
-    if cands[i] == nil or not isPluginSurface[cands[i].text] then
-      out[#out + 1] = { engine_index = i - 1 }
-    end
-  end
-  return { candidates = out }
+local function remoteSurfaces(reading)
+  local shard = getShard(firstKana(reading))
+  if not shard then return nil end
+  return shardLookup(shard, reading)
 end
 
--- ================= 设置 =================
-local function trim(s)
-  return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+-- ---------- 前缀索引（内置） ----------
+
+local builtinBuckets = nil
+local function getBuiltinBuckets()
+  if builtinBuckets then return builtinBuckets end
+  builtinBuckets = {}
+  for reading in pairs(BUILTIN) do
+    local k2 = reading:sub(1, 6)
+    local b = builtinBuckets[k2]
+    if not b then b = {}; builtinBuckets[k2] = b end
+    b[#b + 1] = reading
+  end
+  return builtinBuckets
+end
+
+-- 前缀联想：返回最多 MAX_PREFIX 个表记
+local function prefixSurfaces(input)
+  local out, seen = {}, {}
+  local function push(surf)
+    if surf and not seen[surf] and #out < MAX_PREFIX then
+      seen[surf] = true; out[#out + 1] = surf
+    end
+  end
+  -- 内置：按前两假名取桶再过滤
+  local bucket = getBuiltinBuckets()[input:sub(1, 6)]
+  if bucket then
+    for _, reading in ipairs(bucket) do
+      if reading ~= input and reading:sub(1, #input) == input then
+        local ss = surfacesOf(BUILTIN[reading])
+        if ss then push(ss[1]) end
+      end
+    end
+  end
+  -- 在线：只扫输入首假名的那一个分片
+  if #out < MAX_PREFIX then
+    local shard = getShard(firstKana(input))
+    if shard then
+      local hay = "\n" .. shard
+      local pos = 1
+      while #out < MAX_PREFIX do
+        local f = hay:find("\n" .. input, pos, true)
+        if not f then break end
+        local lineStart = f + 1
+        local tab = hay:find("\t", lineStart, true)
+        local nl = hay:find("\n", lineStart, true)
+        if tab and (not nl or tab < nl) then
+          local reading = hay:sub(lineStart, tab - 1)
+          if reading ~= input then
+            local ss = shardLookup(shard, reading)
+            if ss then push(ss[1]) end
+          end
+        end
+        pos = f + 1
+      end
+    end
+  end
+  return out
+end
+
+-- ---------- 候选变换 ----------
+
+function plugin.transformCandidates(request)
+  if request == nil then return nil end
+  if request.ascii_mode then return nil end
+  local input = request.input_text
+  if input == nil or input == "" then
+    input = request.preedit
+    if input then input = input:gsub("'", "") end
+  end
+  if input == nil or input == "" then return nil end
+  -- 首字节早退：平假名 UTF-8 首字节恒为 0xE3，否则不是日语假名输入
+  if input:byte(1) ~= 0xE3 then return nil end
+
+  local engine = request.candidates or {}
+  local engineSet = {}
+  for _, c in ipairs(engine) do
+    if c and c.text then engineSet[c.text] = true end
+  end
+
+  -- 1) 精确命中：内置 + 在线合并、去重、让位、上限
+  local exact = {}
+  local function collect(list)
+    if not list then return end
+    for _, surf in ipairs(list) do
+      if #exact >= MAX_SURFACES then break end
+      if not engineSet[surf] then
+        local dup = false
+        for _, e in ipairs(exact) do if e == surf then dup = true break end end
+        if not dup then exact[#exact + 1] = surf end
+      end
+    end
+  end
+  collect(surfacesOf(BUILTIN[input]))
+  if #exact < MAX_SURFACES then collect(remoteSurfaces(input)) end
+
+  local items = {}
+  if #exact > 0 then
+    for _, surf in ipairs(exact) do
+      items[#items + 1] = { text = surf, comment = COMMENT }
+    end
+    for i = 0, #engine - 1 do items[#items + 1] = { engine_index = i } end
+    return { candidates = items }
+  end
+
+  -- 2) 前缀联想：守卫（纯假名、2~4 字）+ 插在引擎前两名之后
+  local blen = #input
+  if blen >= 6 and blen <= 12 and isPureKana(input) then
+    local prefs = prefixSurfaces(input)
+    local kept = {}
+    for _, surf in ipairs(prefs) do
+      if not engineSet[surf] then kept[#kept + 1] = surf end
+    end
+    if #kept > 0 and #engine >= 1 then
+      local head = math.min(2, #engine)
+      for i = 0, head - 1 do items[#items + 1] = { engine_index = i } end
+      for _, surf in ipairs(kept) do
+        items[#items + 1] = { text = surf, comment = COMMENT }
+      end
+      for i = head, #engine - 1 do items[#items + 1] = { engine_index = i } end
+      return { candidates = items }
+    end
+  end
+
+  return nil
+end
+
+-- ---------- 设置与在线更新 ----------
+
+local function currentDictUrl()
+  local u = host.config.get("dictUrl")
+  if u == nil or u == "" or u:find("slang%.json") then return DEFAULT_DICT_URL end
+  return u
 end
 
 function plugin.getSettingsSchema()
-  if host ~= nil and host.config ~= nil then
-    local ok, v = pcall(function() return host.config.get("dictUrl") end)
-    if ok and (v == nil or v == "") then
-      pcall(function() host.config.set("dictUrl", DEFAULT_URL) end)
-    end
+  local u = host.config.get("dictUrl")
+  if u == nil or u:find("slang%.json") then
+    host.config.set("dictUrl", DEFAULT_DICT_URL)
   end
   return {
-    { type = "section", label = "在线词库" },
-    {
-      key = "dictUrl",
-      label = "在线词库地址",
-      type = "text",
-      placeholder = "https://…/slang.json",
-      helpText = "JSON 格式：{\"どぱがき\":\"ドパガキ\"} 这样读音→表记的对象。留空就只用内置词表。",
+    fields = {
+      { key = "dictUrl", type = "text", label = "在线词库地址（TSV）", hint = DEFAULT_DICT_URL },
+      { key = "updateDict", type = "button", label = "更新在线词库" },
     },
-    { key = "updateDict", label = "更新在线词库", type = "button" },
   }
 end
 
--- 设置页按钮：nil = 成功，字符串 = 提示/失败原因（宿主按钮契约，与官方插件一致）
+-- 解析并分片；成功返回 shards 表与条数，失败返回 nil
+local function parseAndShard(text)
+  if text == nil or #text < 100 then return nil end
+  local header, rest = text:match("^#v2\t(%d+)\n(.*)$")
+  if not header then return nil end
+  local expect = tonumber(header)
+  local shards, count = {}, 0
+  for line in (rest .. "\n"):gmatch("([^\n]*)\n") do
+    if line ~= "" then
+      local reading = line:match("^([^\t]+)\t")
+      if not reading then return nil end
+      count = count + 1
+      local k = firstKana(reading)
+      if shards[k] then shards[k] = shards[k] .. "\n" .. line
+      else shards[k] = line end
+    end
+  end
+  if count < 100 or count ~= expect then return nil end
+  return shards, count
+end
+
 function plugin.updateDict()
-  local url = trim(host.config.get("dictUrl") or "")
-  if url == "" then url = DEFAULT_URL end
-  local resp = host.http.request("GET", url, {}, nil, 15000)
-  if resp == nil then
-    return "连不上词库：" .. (host.http.lastError() or "未知错误")
+  local urls = { currentDictUrl(), FALLBACK_DICT_URL }
+  local lastErr = "未知错误"
+  for _, url in ipairs(urls) do
+    local resp, err = host.http.request("GET", url, {}, nil, 15000)
+    if resp and resp.status == 200 and resp.text then
+      local shards, count = parseAndShard(resp.text)
+      if shards then
+        -- 先写新分片，再删旧分片中多余的键，最后落元数据：中途失败不丢旧库
+        local oldKeys = host.config.get("shardKeys") or ""
+        local newKeys = {}
+        for k, v in pairs(shards) do
+          host.config.set("d:" .. k, v)
+          newKeys[#newKeys + 1] = k
+        end
+        local newSet = {}
+        for _, k in ipairs(newKeys) do newSet[k] = true end
+        for k in oldKeys:gmatch("[^,]+") do
+          if not newSet[k] then host.config.remove("d:" .. k) end
+        end
+        host.config.set("shardKeys", table.concat(newKeys, ","))
+        host.config.set("dictMeta", "v2:" .. count)
+        host.config.remove("remoteDict")
+        shardCache = {}; shardCacheN = 0
+        return nil
+      end
+      lastErr = "词库格式校验未通过"
+    else
+      lastErr = err or (resp and ("HTTP " .. tostring(resp.status))) or "网络请求失败"
+    end
   end
-  if resp.status ~= 200 then
-    return "词库返回 " .. tostring(resp.status)
-  end
-  local data = host.json.decode(resp.text or "")
-  if type(data) ~= "table" then return "词库格式看不懂，要 JSON 对象" end
-  local n = 0
-  for k, v in pairs(data) do
-    if type(k) == "string" and type(v) == "string" then n = n + 1 end
-  end
-  if n == 0 then return "词库里没有可用的词条" end
-  host.config.set("remoteDict", resp.text)
-  remoteCache = nil
-  return nil
+  return "更新失败（旧词库已保留）：" .. tostring(lastErr)
 end
 
 return plugin
