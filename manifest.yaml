@@ -2,7 +2,7 @@ id: com.rikka.cyime.plugin.jp_slang
 name: 日语流行语联想
 icon: "語"
 description: 为日语转换补充流行语、网络新词与亚文化词汇：内置精选词表 + 可联网同步的分片词库（TSV），命中时将表记置于候选首位；引擎已收录的表记自动让位，另支持受控前缀联想。候选变换在本地完成，联网仅发生在手动更新词库时。
-version: 0.2.3
+version: 0.2.4
 type: tool
 activation: multi
 entry: main.lua
