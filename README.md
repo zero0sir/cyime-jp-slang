@@ -1,5 +1,7 @@
 # CyIME 日语流行语联想插件
 
+**下载（永远指向最新版）：** <https://github.com/zero0sir/cyime-jp-slang/releases/latest/download/jp-slang.xipk> ｜ [全部版本与更新日志](https://github.com/zero0sir/cyime-jp-slang/releases)
+
 为 [CyIME 输入法](https://github.com/Cyletix/CyIME) 的日语转换补充流行语、网络新词与亚文化词汇的 Lua 插件。
 
 CyIME 的日语转换由 azooKey 引擎与离线词库完成，词库未收录的新词（流行语、网络用语、作品与社群用语等）在转换时难以直接得到目标表记。本插件利用 CyIME 的候选变换（candidate_transform）能力，在候选生成阶段查阅本地词表，命中时将目标表记置于候选首位。
