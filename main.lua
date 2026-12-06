@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.2
+-- 日语流行语联想插件 v0.2.3
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -175,14 +175,18 @@ end
 function plugin.transformCandidates(request)
   if request == nil then return nil end
   if request.ascii_mode then return nil end
-  local input = request.input_text
-  if input == nil or input == "" then
-    input = request.preedit
-    if input then input = input:gsub("'", "") end
+  -- 读音键选择（0.2.0/0.2.1 的教训）：日语罗马字模式下 input_text 是罗马字串
+  -- （如 "kaeruka"），preedit 才是假名回显；フリック模式下 input_text 直接是假名。
+  -- 依次尝试 input_text 与去分隔符的 preedit，取第一个以假名（首字节 0xE3）开头的。
+  -- 两个都不是假名开头（如中文拼音）才早退——守卫不能只看 input_text 一个字段。
+  local input = nil
+  if request.input_text and request.input_text ~= "" and request.input_text:byte(1) == 0xE3 then
+    input = request.input_text
+  elseif request.preedit and request.preedit ~= "" then
+    local p = request.preedit:gsub("'", ""):gsub(" ", "")
+    if p:byte(1) == 0xE3 then input = p end
   end
-  if input == nil or input == "" then return nil end
-  -- 首字节早退：平假名 UTF-8 首字节恒为 0xE3，否则不是日语假名输入
-  if input:byte(1) ~= 0xE3 then return nil end
+  if input == nil then return nil end
 
   local engine = request.candidates or {}
   local engineSet = {}
