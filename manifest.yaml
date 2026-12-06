@@ -1,0 +1,13 @@
+id: com.rikka.cyime.plugin.jp_slang
+name: 日语流行语联想
+icon: "語"
+description: 为日语转换补充流行语、网络新词与亚文化词汇：内置精选词表，并可联网同步在线词库，命中时将表记置于候选首位（内置与在线表记不同时并列展示、由用户选用）。候选变换在本地完成，在线词库仅在手动更新时下载。
+version: 0.1.3
+type: tool
+activation: multi
+entry: main.lua
+minHostVersion: 1.15.75
+network:
+  allowCustomHosts: true
+capabilities:
+  candidate_transform: true
