@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.3
+-- 日语流行语联想插件 v0.2.4
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -189,18 +189,26 @@ function plugin.transformCandidates(request)
   if input == nil then return nil end
 
   local engine = request.candidates or {}
-  local engineSet = {}
-  for _, c in ipairs(engine) do
-    if c and c.text then engineSet[c.text] = true end
+  -- 引擎排名表：让位只认前 YIELD_TOP 名（0.2.3 的教训：引擎候选列表很长，
+  -- 表记排在几十名开外也算「引擎有」会把插件候选误杀——用户根本翻不到那一条）
+  local YIELD_TOP = 3
+  local engineRank = {}
+  for i, c in ipairs(engine) do
+    if c and c.text and engineRank[c.text] == nil then engineRank[c.text] = i - 1 end
+  end
+  local function yielded(surf)
+    local r = engineRank[surf]
+    return r ~= nil and r < YIELD_TOP
   end
 
-  -- 1) 精确命中：内置 + 在线合并、去重、让位、上限
-  local exact = {}
+  -- 1) 精确命中：内置 + 在线合并、去重、上限；让位与补位分开记
+  local exact, anchored = {}, {}
   local function collect(list)
     if not list then return end
     for _, surf in ipairs(list) do
-      if #exact >= MAX_SURFACES then break end
-      if not engineSet[surf] then
+      if yielded(surf) then
+        anchored[surf] = true
+      elseif #exact < MAX_SURFACES then
         local dup = false
         for _, e in ipairs(exact) do if e == surf then dup = true break end end
         if not dup then exact[#exact + 1] = surf end
@@ -208,14 +216,41 @@ function plugin.transformCandidates(request)
     end
   end
   collect(surfacesOf(BUILTIN[input]))
-  if #exact < MAX_SURFACES then collect(remoteSurfaces(input)) end
+  collect(remoteSurfaces(input))
 
   local items = {}
   if #exact > 0 then
-    for _, surf in ipairs(exact) do
-      items[#items + 1] = { text = surf, comment = COMMENT }
+    local exactSet = {}
+    for _, surf in ipairs(exact) do exactSet[surf] = true end
+    local hasAnchor = false
+    for _ in pairs(anchored) do hasAnchor = true break end
+    if not hasAnchor then
+      -- 无让位锚点：插件候选直接置顶，其余引擎候选剔除同名深位副本
+      for _, surf in ipairs(exact) do
+        items[#items + 1] = { text = surf, comment = COMMENT }
+      end
+      for i = 0, #engine - 1 do
+        if not exactSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
+      end
+    else
+      -- 有让位锚点：引擎原序输出，插件候选紧跟在第一个让位表记之后
+      local inserted = false
+      for i = 0, #engine - 1 do
+        local t = engine[i + 1].text
+        if not exactSet[t] then items[#items + 1] = { engine_index = i } end
+        if not inserted and anchored[t] then
+          for _, surf in ipairs(exact) do
+            items[#items + 1] = { text = surf, comment = COMMENT }
+          end
+          inserted = true
+        end
+      end
+      if not inserted then
+        for _, surf in ipairs(exact) do
+          items[#items + 1] = { text = surf, comment = COMMENT }
+        end
+      end
     end
-    for i = 0, #engine - 1 do items[#items + 1] = { engine_index = i } end
     return { candidates = items }
   end
 
@@ -225,7 +260,7 @@ function plugin.transformCandidates(request)
     local prefs = prefixSurfaces(input)
     local kept = {}
     for _, surf in ipairs(prefs) do
-      if not engineSet[surf] then kept[#kept + 1] = surf end
+      if not yielded(surf) then kept[#kept + 1] = surf end
     end
     if #kept > 0 and #engine >= 1 then
       local head = math.min(2, #engine)
@@ -233,7 +268,11 @@ function plugin.transformCandidates(request)
       for _, surf in ipairs(kept) do
         items[#items + 1] = { text = surf, comment = COMMENT }
       end
-      for i = head, #engine - 1 do items[#items + 1] = { engine_index = i } end
+      local keptSet = {}
+      for _, surf in ipairs(kept) do keptSet[surf] = true end
+      for i = head, #engine - 1 do
+        if not keptSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
+      end
       return { candidates = items }
     end
   end
