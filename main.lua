@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.0
+-- 日语流行语联想插件 v0.2.1
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -250,11 +250,12 @@ function plugin.getSettingsSchema()
   if u == nil or u:find("slang%.json") then
     host.config.set("dictUrl", DEFAULT_DICT_URL)
   end
+  -- 契约（LuaPluginContract）：getSettingsSchema 返回 UiNode 数组，
+  -- 不是 {fields=...} 包装（0.2.0 及以前写错了包装层，宿主解析为空表单）
   return {
-    fields = {
-      { key = "dictUrl", type = "text", label = "在线词库地址（TSV）", hint = DEFAULT_DICT_URL },
-      { key = "updateDict", type = "button", label = "更新在线词库" },
-    },
+    { type = "text", key = "dictUrl", label = "在线词库地址（TSV）",
+      defaultValue = DEFAULT_DICT_URL, placeholder = DEFAULT_DICT_URL },
+    { type = "button", key = "updateDict", label = "更新在线词库" },
   }
 end
 
