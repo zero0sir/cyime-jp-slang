@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.4
+-- 日语流行语联想插件 v0.2.5
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -298,8 +298,15 @@ function plugin.getSettingsSchema()
   end
   -- 契约（LuaPluginContract）：getSettingsSchema 返回 UiNode 数组，
   -- 不是 {fields=...} 包装（0.2.0 及以前写错了包装层，宿主解析为空表单）
+  local ver = host.config.get("dictVer") or ""
+  local meta = host.config.get("dictMeta") or ""
+  local cnt = meta:match(":(%d+)$") or ""
+  local verLabel = "在线词库地址（TSV）"
+  if ver ~= "" then
+    verLabel = verLabel .. "｜当前词库 " .. ver .. (cnt ~= "" and (" · " .. cnt .. " 条") or "")
+  end
   return {
-    { type = "text", key = "dictUrl", label = "在线词库地址（TSV）",
+    { type = "text", key = "dictUrl", label = verLabel,
       defaultValue = DEFAULT_DICT_URL, placeholder = DEFAULT_DICT_URL },
     { type = "button", key = "updateDict", label = "更新在线词库" },
   }
@@ -308,9 +315,10 @@ end
 -- 解析并分片；成功返回 shards 表与条数，失败返回 nil
 local function parseAndShard(text)
   if text == nil or #text < 100 then return nil end
-  local header, rest = text:match("^#v2\t(%d+)\n(.*)$")
+  local header, extra, rest = text:match("^#v2\t(%d+)\t?([^\n]*)\n(.*)$")
   if not header then return nil end
   local expect = tonumber(header)
+  local version = (extra or ""):match("v[%d%.]+") or ""
   local shards, count = {}, 0
   for line in (rest .. "\n"):gmatch("([^\n]*)\n") do
     if line ~= "" then
@@ -323,7 +331,7 @@ local function parseAndShard(text)
     end
   end
   if count < 100 or count ~= expect then return nil end
-  return shards, count
+  return shards, count, version
 end
 
 function plugin.updateDict()
@@ -332,7 +340,10 @@ function plugin.updateDict()
   for _, url in ipairs(urls) do
     local resp, err = host.http.request("GET", url, {}, nil, 15000)
     if resp and resp.status == 200 and resp.text then
-      local shards, count = parseAndShard(resp.text)
+      local shards, count, version = parseAndShard(resp.text)
+      if shards and version ~= "" and version == (host.config.get("dictVer") or "") then
+        return nil -- 版本未变：已是最新，跳过分片重写
+      end
       if shards then
         -- 先写新分片，再删旧分片中多余的键，最后落元数据：中途失败不丢旧库
         local oldKeys = host.config.get("shardKeys") or ""
@@ -348,6 +359,7 @@ function plugin.updateDict()
         end
         host.config.set("shardKeys", table.concat(newKeys, ","))
         host.config.set("dictMeta", "v2:" .. count)
+        host.config.set("dictVer", version or "")
         host.config.remove("remoteDict")
         shardCache = {}; shardCacheN = 0
         return nil
