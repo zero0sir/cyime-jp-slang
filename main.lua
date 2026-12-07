@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.2.5
+-- 日语流行语联想插件 v0.3.0
 -- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
@@ -172,6 +172,96 @@ end
 
 -- ---------- 候选变换 ----------
 
+
+-- ---------- 纠错（0.3.0）：一字之差的读音猜测 ----------
+local FUZZY_COMMENT = "もしかして"
+local function splitChars(s)
+  local out, i = {}, 1
+  while i <= #s do
+    local b = s:byte(i)
+    local len = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+    out[#out + 1] = s:sub(i, i + len - 1)
+    i = i + len
+  end
+  return out
+end
+-- 编辑距离恰为 1（替换/相邻交换/插入/删除其一），0 或 ≥2 返回 false
+local function dist1(A, B)
+  local la, lb = #A, #B
+  if la == lb then
+    local d1, d2 = nil, nil
+    for i = 1, la do
+      if A[i] ~= B[i] then
+        if d1 == nil then d1 = i elseif d2 == nil then d2 = i else return false end
+      end
+    end
+    if d1 == nil then return false end
+    if d2 == nil then return true end
+    return d2 == d1 + 1 and A[d1] == B[d2] and A[d2] == B[d1]
+  elseif lb == la + 1 or la == lb + 1 then
+    local L, S = A, B
+    if lb == la + 1 then L, S = B, A end
+    local i, j, skipped = 1, 1, false
+    while j <= #S do
+      if L[i] == S[j] then i = i + 1; j = j + 1
+      elseif not skipped then skipped = true; i = i + 1
+      else return false end
+    end
+    return true
+  end
+  return false
+end
+local DAKUTEN_PAIR = {}
+do
+  local pairs_ = { "かが", "きぎ", "くぐ", "けげ", "こご", "さざ", "しじ", "すず", "せぜ", "そぞ",
+    "ただ", "ちぢ", "つづ", "てで", "とど", "うゔ" }
+  for _, p in ipairs(pairs_) do
+    local a, b = p:sub(1, 3), p:sub(4, 6)
+    DAKUTEN_PAIR[a] = b; DAKUTEN_PAIR[b] = a
+  end
+  DAKUTEN_PAIR["は"] = "ば"; DAKUTEN_PAIR["ば"] = "ぱ"; DAKUTEN_PAIR["ぱ"] = "は"
+  DAKUTEN_PAIR["ひ"] = "び"; DAKUTEN_PAIR["び"] = "ぴ"; DAKUTEN_PAIR["ぴ"] = "ひ"
+  DAKUTEN_PAIR["ふ"] = "ぶ"; DAKUTEN_PAIR["ぶ"] = "ぷ"; DAKUTEN_PAIR["ぷ"] = "ふ"
+  DAKUTEN_PAIR["へ"] = "べ"; DAKUTEN_PAIR["べ"] = "ぺ"; DAKUTEN_PAIR["ぺ"] = "へ"
+  DAKUTEN_PAIR["ほ"] = "ぼ"; DAKUTEN_PAIR["ぼ"] = "ぽ"; DAKUTEN_PAIR["ぽ"] = "ほ"
+end
+-- 只扫同首假名分片 + 浊音变体分片 + 内置表（热路径预算内）；同长命中优先
+local function fuzzySurfaces(reading)
+  local target = splitChars(reading)
+  local n = #target
+  if n < 3 or n > 8 then return {} end
+  local sameLen, diffLen = {}, {}
+  local function consider(r2, surfaces)
+    local B = splitChars(r2)
+    if math.abs(#B - n) > 1 then return end
+    if dist1(target, B) then
+      local bucket = (#B == n) and sameLen or diffLen
+      for _, surf in ipairs(surfaces) do bucket[#bucket + 1] = surf end
+    end
+  end
+  for r2, v in pairs(BUILTIN) do consider(r2, surfacesOf(v)) end
+  local k1 = firstKana(reading)
+  local keys = { k1 }
+  if DAKUTEN_PAIR[k1] then keys[#keys + 1] = DAKUTEN_PAIR[k1] end
+  for _, k in ipairs(keys) do
+    local shard = getShard(k)
+    if shard then
+      for line in (shard .. "\n"):gmatch("([^\n]*)\n") do
+        local r2, rest = line:match("^([^\t]+)\t(.+)$")
+        if r2 then
+          local surfs = {}
+          for surf in rest:gmatch("[^\t]+") do surfs[#surfs + 1] = surf end
+          consider(r2, surfs)
+        end
+      end
+    end
+  end
+  local out = {}
+  for _, surf in ipairs(sameLen) do out[#out + 1] = surf end
+  for _, surf in ipairs(diffLen) do out[#out + 1] = surf end
+  return out
+end
+
 function plugin.transformCandidates(request)
   if request == nil then return nil end
   if request.ascii_mode then return nil end
@@ -187,6 +277,10 @@ function plugin.transformCandidates(request)
     if p:byte(1) == 0xE3 then input = p end
   end
   if input == nil then return nil end
+  -- 尾部未闭合的罗马字（如敲到 pien 的 n、dopagaki 的尾 i）剥掉再查，
+  -- 否则 preedit 带着 ASCII 尾巴会让精确/前缀/纠错全部落空
+  input = input:gsub("[a-z]+$", "")
+  if input == "" then return nil end
 
   local engine = request.candidates or {}
   -- 引擎排名表：让位只认前 YIELD_TOP 名（0.2.3 的教训：引擎候选列表很长，
@@ -272,6 +366,31 @@ function plugin.transformCandidates(request)
       for _, surf in ipairs(kept) do keptSet[surf] = true end
       for i = head, #engine - 1 do
         if not keptSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
+      end
+      return { candidates = items }
+    end
+  end
+
+  -- 3) 纠错：精确、前缀都未命中且是纯假名时，猜一字之差的词条，
+  --    带「もしかして」注释插在引擎前两名之后，绝不抢首位
+  if isPureKana(input) and #engine >= 1 then
+    local fuzz = fuzzySurfaces(input)
+    local kept, seen = {}, {}
+    for _, surf in ipairs(fuzz) do
+      if #kept >= MAX_SURFACES then break end
+      if not yielded(surf) and not seen[surf] then
+        seen[surf] = true
+        kept[#kept + 1] = surf
+      end
+    end
+    if #kept > 0 then
+      local head = math.min(2, #engine)
+      for i = 0, head - 1 do items[#items + 1] = { engine_index = i } end
+      for _, surf in ipairs(kept) do
+        items[#items + 1] = { text = surf, comment = FUZZY_COMMENT }
+      end
+      for i = head, #engine - 1 do
+        if not seen[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
       return { candidates = items }
     end
