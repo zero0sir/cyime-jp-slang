@@ -1,22 +1,28 @@
--- 日语流行语联想插件 v0.3.0
--- 设计要点（经 Gemini Neon 审计 + 真机实测后定稿）：
+-- 日语流行语联想插件 v0.4.0
+-- 设计要点（经两轮 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
---  2) 在线词库用「首假名分片 + TSV」存储（host.config 底层是 SharedPreferences，
---     整表 JSON 解码有 15ms 超时/熔断风险）；查表只在 1~3KB 的单个分片里做字面搜索。
---  3) 完全让位：引擎候选里已有的表记，插件不再插入，不干预引擎排序
---     （实测 azooKey 不会从插件直出候选学习，插件只填引擎的空缺）。
---  4) 受控前缀联想：无精确命中时才触发，纯假名且 >=2 字，结果插在引擎前两名之后、上限 2 条。
---  5) 更新带校验：格式或条数不达标绝不覆盖旧词库；主源失败自动切备用 CDN 源。
+--  2) 存储（0.4.0 重构）：在线词库整表存单个 config 键 dictTsv；onLoad（IO 线程、
+--     180s 预算）一次性解析建内存索引，热路径只查内存、零 config 读取
+--     （config 每值走 Keystore AES-GCM，旧分片方案每键解密且拖慢设置页）。
+--     每 50 次变换廉价核对一次版本戳，跨实例更新也能跟上。
+--  3) 完全让位：引擎前三名里已有的表记，插件不再插入；若精确词条全部让位，
+--     直接不干预（0.4.0 修：此前会穿透进前缀/纠错路白跑甚至误插）。
+--  4) 受控前缀联想：无精确命中时才触发，纯假名且 2~4 字，插在引擎前两名之后、上限 2 条。
+--  5) 纠错（0.3.0）：精确/前缀都未命中时猜一字之差，带「もしかして」插第 3 位；
+--     已知社死源（如 あへがお）列入黑名单，永不作为纠错猜测出现（正常打对仍可出）。
+--  6) 更新带校验：格式或条数不达标绝不覆盖旧词库；失败原因取 host.http.lastError()。
 
 local plugin = {}
 
 local DEFAULT_DICT_URL = "https://cdn.jsdelivr.net/gh/zero0sir/jp-slang-dict@main/slang.tsv"
-local FALLBACK_DICT_URL = "https://raw.githubusercontent.com/zero0sir/jp-slang-dict/main/slang.tsv"
 local COMMENT = "流行語"
 local MAX_SURFACES = 2
 local MAX_PREFIX = 2
+local MAX_OUT = 20 -- 宿主硬截断 TRANSFORM_MAX_CANDIDATES
 
 -- 内置精选词表：值可为字符串或表记数组（已按正式度离线排序）
+-- 0.4.0 修错：つんどく（旧误 つんだく）、しか勝たん（旧误 鹿ヶ谷たん）；
+-- 删除表记与读音完全相同（引擎必出、插件插了也无用且扰乱前缀流）的条目。
 local BUILTIN = {
   ["どぱがき"] = "ドパガキ",
   ["かえるか"] = "蛙化",
@@ -31,31 +37,27 @@ local BUILTIN = {
   ["がちぜい"] = "ガチ勢",
   ["ばずる"] = "バズる",
   ["えもい"] = "エモい",
-  ["きゅんです"] = "きゅんです",
-  ["おぢさん"] = "おぢさん",
-  ["ちゅきちゅき"] = "ちゅきちゅき",
   ["ぬいかつ"] = "ぬい活",
   ["りあじゅう"] = "リア充",
-  ["ぼっち"] = "ぼっち",
-  ["つんだく"] = "積読",
+  ["つんどく"] = "積読",
   ["おとなかい"] = "大人買い",
   ["ひきにーと"] = "ヒキニート",
   ["めろい"] = "メロい",
   ["くさはえる"] = "草生える",
-  ["おはようございまーす"] = "おはようございまーす",
   ["やばい"] = "ヤバい",
   ["まじまんじ"] = "マジ卍",
-  ["あげみざわ"] = "あげみざわ",
-  ["りょ"] = "りょ",
-  ["おけまる"] = "おけまる",
   ["きまず"] = "気まず",
-  ["すこ"] = "すこ",
   ["よき"] = "良き",
-  ["わかりみ"] = "わかりみ",
-  ["つらみ"] = "つらみ",
-  ["ねむみ"] = "ねむみ",
-  ["しかかたん"] = "鹿ヶ谷たん",
+  ["しかかたん"] = "しか勝たん",
   ["とぅいんくる"] = "トゥインクル",
+}
+
+-- 纠错黑名单：这些读音本身是正经词条（打对了照常出），但绝不作为
+-- 「もしかして」猜测塞给别的输入（あさがお→アヘ顔 类社死防护）
+local FUZZY_BLOCK = {
+  ["あへがお"] = true,
+  ["でんま"] = true,
+  ["おんなざこ"] = true,
 }
 
 -- ---------- 工具 ----------
@@ -76,39 +78,105 @@ local function isPureKana(s)
   return #s >= 3 and s:byte(1) == 0xE3
 end
 
--- ---------- 在线词库（分片 TSV） ----------
+-- ---------- 在线词库：单键存储 + 内存索引 ----------
 
-local shardCache = {}   -- kana -> shard 原文
-local shardCacheN = 0
+local dictMap = nil       -- reading -> 表记数组
+local dictBuckets = nil   -- 前两假名 -> reading 数组（前缀联想用）
+local dictStamp = nil     -- 索引对应的词库版本戳
+local stampCounter = 0
 
-local function getShard(kana)
-  local s = shardCache[kana]
-  if s ~= nil then return s end
-  local v = host.config.get("d:" .. kana)
-  if v == nil or v == "" then return nil end
-  if shardCacheN >= 16 then shardCache = {}; shardCacheN = 0 end
-  shardCache[kana] = v
-  shardCacheN = shardCacheN + 1
-  return v
+local function buildBuckets(map)
+  local buckets = {}
+  for reading in pairs(map) do
+    local k2 = reading:sub(1, 6)
+    local b = buckets[k2]
+    if not b then b = {}; buckets[k2] = b end
+    b[#b + 1] = reading
+  end
+  return buckets
 end
 
--- 在分片原文里按行首字面查找 reading，返回其表记数组或 nil
-local function shardLookup(shard, reading)
-  local hay = "\n" .. shard
-  local pos = hay:find("\n" .. reading .. "\t", 1, true)
-  if not pos then return nil end
-  local start = pos + #reading + 2
-  local nl = hay:find("\n", start, true)
-  local rest = nl and hay:sub(start, nl - 1) or hay:sub(start)
-  local out = {}
-  for surf in rest:gmatch("[^\t]+") do out[#out + 1] = surf end
-  return out
+-- 解析 TSV 全文；成功返回 map, count, version，失败返回 nil
+local function parseDictText(text)
+  if text == nil or #text < 100 then return nil end
+  local header, extra, rest = text:match("^#v2\t(%d+)\t?([^\n]*)\n(.*)$")
+  if not header then return nil end
+  local expect = tonumber(header)
+  local version = (extra or ""):match("v[%d%.]+") or ""
+  local map, count = {}, 0
+  for raw in (rest .. "\n"):gmatch("([^\n]*)\n") do
+    local line = raw:gsub("\r$", "")
+    if line ~= "" then
+      local reading, surfRest = line:match("^([^\t]+)\t(.+)$")
+      if not reading or reading:byte(1) ~= 0xE3 then return nil end
+      local surfs = {}
+      for surf in surfRest:gmatch("[^\t]+") do surfs[#surfs + 1] = surf end
+      if #surfs == 0 then return nil end
+      map[reading] = surfs
+      count = count + 1
+    end
+  end
+  if count < 100 or count ~= expect then return nil end
+  return map, count, version
 end
 
-local function remoteSurfaces(reading)
-  local shard = getShard(firstKana(reading))
-  if not shard then return nil end
-  return shardLookup(shard, reading)
+-- 从 config 建索引：优先 dictTsv；无则从 0.3.x 的旧分片迁移（拼回全文、写单键、删旧键）
+local function buildIndexFromConfig()
+  local text = host.config.get("dictTsv")
+  if text and text ~= "" then
+    local map, _, version = parseDictText(text)
+    if map then
+      dictMap = map
+      dictBuckets = buildBuckets(map)
+      dictStamp = version
+      return true
+    end
+  end
+  local oldKeys = host.config.get("shardKeys")
+  if oldKeys and oldKeys ~= "" then
+    local lines = {}
+    for k in oldKeys:gmatch("[^,]+") do
+      local shard = host.config.get("d:" .. k)
+      if shard and shard ~= "" then lines[#lines + 1] = shard end
+    end
+    if #lines > 0 then
+      local ver = host.config.get("dictVer") or ""
+      local meta = host.config.get("dictMeta") or ""
+      local cnt = meta:match(":(%d+)$") or "0"
+      local full = "#v2\t" .. cnt .. "\t" .. ver .. "\n" .. table.concat(lines, "\n") .. "\n"
+      local map, count, version = parseDictText(full)
+      if map then
+        host.config.set("dictTsv", full)
+        for k in oldKeys:gmatch("[^,]+") do host.config.remove("d:" .. k) end
+        host.config.remove("shardKeys")
+        dictMap = map
+        dictBuckets = buildBuckets(map)
+        dictStamp = version
+        return true
+      end
+    end
+  end
+  dictMap = nil
+  dictBuckets = nil
+  return false
+end
+
+local function ensureIndex()
+  if dictMap then
+    -- 每 50 次变换核对一次版本戳：若另一实例刚更新过词库，跟随重建
+    stampCounter = stampCounter + 1
+    if stampCounter >= 50 then
+      stampCounter = 0
+      local v = host.config.get("dictVer") or ""
+      if dictStamp ~= nil and v ~= "" and v ~= dictStamp then buildIndexFromConfig() end
+    end
+    return
+  end
+  buildIndexFromConfig()
+end
+
+function plugin.onLoad()
+  buildIndexFromConfig()
 end
 
 -- ---------- 前缀索引（内置） ----------
@@ -126,7 +194,7 @@ local function getBuiltinBuckets()
   return builtinBuckets
 end
 
--- 前缀联想：返回最多 MAX_PREFIX 个表记
+-- 前缀联想：返回最多 MAX_PREFIX 个表记（内置优先，在线其次）
 local function prefixSurfaces(input)
   local out, seen = {}, {}
   local function push(surf)
@@ -134,8 +202,8 @@ local function prefixSurfaces(input)
       seen[surf] = true; out[#out + 1] = surf
     end
   end
-  -- 内置：按前两假名取桶再过滤
-  local bucket = getBuiltinBuckets()[input:sub(1, 6)]
+  local k2 = input:sub(1, 6)
+  local bucket = getBuiltinBuckets()[k2]
   if bucket then
     for _, reading in ipairs(bucket) do
       if reading ~= input and reading:sub(1, #input) == input then
@@ -144,36 +212,23 @@ local function prefixSurfaces(input)
       end
     end
   end
-  -- 在线：只扫输入首假名的那一个分片
-  if #out < MAX_PREFIX then
-    local shard = getShard(firstKana(input))
-    if shard then
-      local hay = "\n" .. shard
-      local pos = 1
-      while #out < MAX_PREFIX do
-        local f = hay:find("\n" .. input, pos, true)
-        if not f then break end
-        local lineStart = f + 1
-        local tab = hay:find("\t", lineStart, true)
-        local nl = hay:find("\n", lineStart, true)
-        if tab and (not nl or tab < nl) then
-          local reading = hay:sub(lineStart, tab - 1)
-          if reading ~= input then
-            local ss = shardLookup(shard, reading)
-            if ss then push(ss[1]) end
-          end
+  if #out < MAX_PREFIX and dictBuckets then
+    local db = dictBuckets[k2]
+    if db then
+      for _, reading in ipairs(db) do
+        if reading ~= input and reading:sub(1, #input) == input then
+          local ss = dictMap[reading]
+          if ss then push(ss[1]) end
         end
-        pos = f + 1
+        if #out >= MAX_PREFIX then break end
       end
     end
   end
   return out
 end
 
--- ---------- 候选变换 ----------
+-- ---------- 纠错：一字之差的读音猜测 ----------
 
-
--- ---------- 纠错（0.3.0）：一字之差的读音猜测 ----------
 local FUZZY_COMMENT = "もしかして"
 local function splitChars(s)
   local out, i = {}, 1
@@ -211,27 +266,30 @@ local function dist1(A, B)
   end
   return false
 end
-local DAKUTEN_PAIR = {}
+-- 清音→浊音/半浊音的邻居表（は行有两个邻居，0.3.0 的单向环已修）
+local DAKUTEN_GROUP = {}
 do
   local pairs_ = { "かが", "きぎ", "くぐ", "けげ", "こご", "さざ", "しじ", "すず", "せぜ", "そぞ",
     "ただ", "ちぢ", "つづ", "てで", "とど", "うゔ" }
   for _, p in ipairs(pairs_) do
     local a, b = p:sub(1, 3), p:sub(4, 6)
-    DAKUTEN_PAIR[a] = b; DAKUTEN_PAIR[b] = a
+    DAKUTEN_GROUP[a] = { b }; DAKUTEN_GROUP[b] = { a }
   end
-  DAKUTEN_PAIR["は"] = "ば"; DAKUTEN_PAIR["ば"] = "ぱ"; DAKUTEN_PAIR["ぱ"] = "は"
-  DAKUTEN_PAIR["ひ"] = "び"; DAKUTEN_PAIR["び"] = "ぴ"; DAKUTEN_PAIR["ぴ"] = "ひ"
-  DAKUTEN_PAIR["ふ"] = "ぶ"; DAKUTEN_PAIR["ぶ"] = "ぷ"; DAKUTEN_PAIR["ぷ"] = "ふ"
-  DAKUTEN_PAIR["へ"] = "べ"; DAKUTEN_PAIR["べ"] = "ぺ"; DAKUTEN_PAIR["ぺ"] = "へ"
-  DAKUTEN_PAIR["ほ"] = "ぼ"; DAKUTEN_PAIR["ぼ"] = "ぽ"; DAKUTEN_PAIR["ぽ"] = "ほ"
+  local function trio(x, y, z)
+    DAKUTEN_GROUP[x] = { y, z }; DAKUTEN_GROUP[y] = { x, z }; DAKUTEN_GROUP[z] = { x, y }
+  end
+  trio("は", "ば", "ぱ"); trio("ひ", "び", "ぴ"); trio("ふ", "ぶ", "ぷ")
+  trio("へ", "べ", "ぺ"); trio("ほ", "ぼ", "ぽ")
 end
--- 只扫同首假名分片 + 浊音变体分片 + 内置表（热路径预算内）；同长命中优先
+-- 只考虑同首假名（含浊音邻居）的词条 + 内置表；同长命中优先
 local function fuzzySurfaces(reading)
   local target = splitChars(reading)
   local n = #target
   if n < 3 or n > 8 then return {} end
   local sameLen, diffLen = {}, {}
   local function consider(r2, surfaces)
+    if FUZZY_BLOCK[r2] then return end
+    if math.abs(#r2 - #reading) > 3 then return end
     local B = splitChars(r2)
     if math.abs(#B - n) > 1 then return end
     if dist1(target, B) then
@@ -240,20 +298,13 @@ local function fuzzySurfaces(reading)
     end
   end
   for r2, v in pairs(BUILTIN) do consider(r2, surfacesOf(v)) end
-  local k1 = firstKana(reading)
-  local keys = { k1 }
-  if DAKUTEN_PAIR[k1] then keys[#keys + 1] = DAKUTEN_PAIR[k1] end
-  for _, k in ipairs(keys) do
-    local shard = getShard(k)
-    if shard then
-      for line in (shard .. "\n"):gmatch("([^\n]*)\n") do
-        local r2, rest = line:match("^([^\t]+)\t(.+)$")
-        if r2 then
-          local surfs = {}
-          for surf in rest:gmatch("[^\t]+") do surfs[#surfs + 1] = surf end
-          consider(r2, surfs)
-        end
-      end
+  if dictMap then
+    local k1 = firstKana(reading)
+    local firsts = { [k1] = true }
+    local grp = DAKUTEN_GROUP[k1]
+    if grp then for _, k in ipairs(grp) do firsts[k] = true end end
+    for r2, surfs in pairs(dictMap) do
+      if firsts[firstKana(r2)] then consider(r2, surfs) end
     end
   end
   local out = {}
@@ -262,9 +313,12 @@ local function fuzzySurfaces(reading)
   return out
 end
 
+-- ---------- 候选变换 ----------
+
 function plugin.transformCandidates(request)
   if request == nil then return nil end
   if request.ascii_mode then return nil end
+  ensureIndex()
   -- 读音键选择（0.2.0/0.2.1 的教训）：日语罗马字模式下 input_text 是罗马字串
   -- （如 "kaeruka"），preedit 才是假名回显；フリック模式下 input_text 直接是假名。
   -- 依次尝试 input_text 与去分隔符的 preedit，取第一个以假名（首字节 0xE3）开头的。
@@ -279,7 +333,7 @@ function plugin.transformCandidates(request)
   if input == nil then return nil end
   -- 尾部未闭合的罗马字（如敲到 pien 的 n、dopagaki 的尾 i）剥掉再查，
   -- 否则 preedit 带着 ASCII 尾巴会让精确/前缀/纠错全部落空
-  input = input:gsub("[a-z]+$", "")
+  input = input:gsub("[A-Za-z]+$", "")
   if input == "" then return nil end
 
   local engine = request.candidates or {}
@@ -310,26 +364,32 @@ function plugin.transformCandidates(request)
     end
   end
   collect(surfacesOf(BUILTIN[input]))
-  collect(remoteSurfaces(input))
+  if dictMap then collect(dictMap[input]) end
+
+  local hasAnchor = false
+  for _ in pairs(anchored) do hasAnchor = true break end
+  -- 精确词条被引擎前三全部收录：插件无事可做，直接不干预
+  -- （0.3.0 会穿透到前缀/纠错路：白扫一遍，还可能给打对的词塞猜测）
+  if #exact == 0 and hasAnchor then return nil end
 
   local items = {}
   if #exact > 0 then
     local exactSet = {}
     for _, surf in ipairs(exact) do exactSet[surf] = true end
-    local hasAnchor = false
-    for _ in pairs(anchored) do hasAnchor = true break end
     if not hasAnchor then
       -- 无让位锚点：插件候选直接置顶，其余引擎候选剔除同名深位副本
       for _, surf in ipairs(exact) do
         items[#items + 1] = { text = surf, comment = COMMENT }
       end
       for i = 0, #engine - 1 do
+        if #items >= MAX_OUT then break end
         if not exactSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
     else
       -- 有让位锚点：引擎原序输出，插件候选紧跟在第一个让位表记之后
       local inserted = false
       for i = 0, #engine - 1 do
+        if #items >= MAX_OUT then break end
         local t = engine[i + 1].text
         if not exactSet[t] then items[#items + 1] = { engine_index = i } end
         if not inserted and anchored[t] then
@@ -365,6 +425,7 @@ function plugin.transformCandidates(request)
       local keptSet = {}
       for _, surf in ipairs(kept) do keptSet[surf] = true end
       for i = head, #engine - 1 do
+        if #items >= MAX_OUT then break end
         if not keptSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
       return { candidates = items }
@@ -390,6 +451,7 @@ function plugin.transformCandidates(request)
         items[#items + 1] = { text = surf, comment = FUZZY_COMMENT }
       end
       for i = head, #engine - 1 do
+        if #items >= MAX_OUT then break end
         if not seen[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
       return { candidates = items }
@@ -411,12 +473,9 @@ local function currentDictUrl()
 end
 
 function plugin.getSettingsSchema()
-  local u = host.config.get("dictUrl")
-  if u == nil or u:find("slang%.json") or OLD_DEFAULTS[u] then
-    host.config.set("dictUrl", DEFAULT_DICT_URL)
-  end
-  -- 契约（LuaPluginContract）：getSettingsSchema 返回 UiNode 数组，
-  -- 不是 {fields=...} 包装（0.2.0 及以前写错了包装层，宿主解析为空表单）
+  -- 注意：不在这里盲写默认 dictUrl——Keystore 瞬时不可读时 get 返回 nil 并不代表
+  -- 键不存在，盲写会覆盖用户自定义地址（宿主有专门的回归测试记录此坑）。
+  -- 地址缺省由 currentDictUrl() 在读取时兜底，表单 defaultValue 负责展示。
   local ver = host.config.get("dictVer") or ""
   local meta = host.config.get("dictMeta") or ""
   local cnt = meta:match(":(%d+)$") or ""
@@ -431,64 +490,39 @@ function plugin.getSettingsSchema()
   }
 end
 
--- 解析并分片；成功返回 shards 表与条数，失败返回 nil
-local function parseAndShard(text)
-  if text == nil or #text < 100 then return nil end
-  local header, extra, rest = text:match("^#v2\t(%d+)\t?([^\n]*)\n(.*)$")
-  if not header then return nil end
-  local expect = tonumber(header)
-  local version = (extra or ""):match("v[%d%.]+") or ""
-  local shards, count = {}, 0
-  for line in (rest .. "\n"):gmatch("([^\n]*)\n") do
-    if line ~= "" then
-      local reading = line:match("^([^\t]+)\t")
-      if not reading then return nil end
-      count = count + 1
-      local k = firstKana(reading)
-      if shards[k] then shards[k] = shards[k] .. "\n" .. line
-      else shards[k] = line end
-    end
-  end
-  if count < 100 or count ~= expect then return nil end
-  return shards, count, version
-end
-
 function plugin.updateDict()
-  local urls = { currentDictUrl(), FALLBACK_DICT_URL }
-  local lastErr = "未知错误"
-  for _, url in ipairs(urls) do
-    local resp, err = host.http.request("GET", url, {}, nil, 15000)
-    if resp and resp.status == 200 and resp.text then
-      local shards, count, version = parseAndShard(resp.text)
-      if shards and version ~= "" and version == (host.config.get("dictVer") or "") then
-        return nil -- 版本未变：已是最新，跳过分片重写
-      end
-      if shards then
-        -- 先写新分片，再删旧分片中多余的键，最后落元数据：中途失败不丢旧库
-        local oldKeys = host.config.get("shardKeys") or ""
-        local newKeys = {}
-        for k, v in pairs(shards) do
-          host.config.set("d:" .. k, v)
-          newKeys[#newKeys + 1] = k
-        end
-        local newSet = {}
-        for _, k in ipairs(newKeys) do newSet[k] = true end
-        for k in oldKeys:gmatch("[^,]+") do
-          if not newSet[k] then host.config.remove("d:" .. k) end
-        end
-        host.config.set("shardKeys", table.concat(newKeys, ","))
-        host.config.set("dictMeta", "v2:" .. count)
-        host.config.set("dictVer", version or "")
-        host.config.remove("remoteDict")
-        shardCache = {}; shardCacheN = 0
-        return nil
-      end
-      lastErr = "词库格式校验未通过"
-    else
-      lastErr = err or (resp and ("HTTP " .. tostring(resp.status))) or "网络请求失败（若备用源被拦：其域名需先在上方地址栏填入并保存授权）"
-    end
+  local url = currentDictUrl()
+  -- 宿主 http.request 只返回单个值（成功 table / 失败 nil），错误原因走 lastError()
+  local resp = host.http.request("GET", url, {}, nil, 15000)
+  if not (resp and resp.status == 200 and resp.text) then
+    local why = nil
+    if host.http.lastError then why = host.http.lastError() end
+    if (why == nil or why == "") and resp then why = "HTTP " .. tostring(resp.status) end
+    if why == nil or why == "" then why = "网络请求失败" end
+    if host.logError then host.logError("jp-slang updateDict failed: " .. tostring(why)) end
+    return "更新失败（旧词库已保留）：" .. tostring(why)
   end
-  return "更新失败（旧词库已保留）：" .. tostring(lastErr)
+  local map, count, version = parseDictText(resp.text)
+  if not map then
+    if host.logError then host.logError("jp-slang updateDict: dict validation failed") end
+    return "更新失败（旧词库已保留）：词库格式校验未通过"
+  end
+  if version ~= "" and version == (host.config.get("dictVer") or "")
+      and host.config.get("dictTsv") then
+    return nil -- 版本未变：已是最新，跳过重写
+  end
+  -- 单键写入（原子），再清旧分片键，最后刷新内存索引
+  host.config.set("dictTsv", resp.text)
+  host.config.set("dictMeta", "v2:" .. count)
+  host.config.set("dictVer", version or "")
+  local oldKeys = host.config.get("shardKeys") or ""
+  for k in oldKeys:gmatch("[^,]+") do host.config.remove("d:" .. k) end
+  host.config.remove("shardKeys")
+  host.config.remove("remoteDict")
+  dictMap = map
+  dictBuckets = buildBuckets(map)
+  dictStamp = version
+  return nil
 end
 
 return plugin
