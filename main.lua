@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.5.1（0.5.0 并入颜文字打字轨；0.5.1 补 おこる/がんばる 触发）
+-- 日语流行语联想插件 v0.5.2（0.5.0 并入颜文字打字轨；0.5.1 补触发词；0.5.2 颜文字改位到流行语词条之后）
 -- 设计要点（经两轮 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 存储（0.4.0 重构）：在线词库整表存单个 config 键 dictTsv；onLoad（IO 线程、
@@ -446,17 +446,35 @@ function plugin.transformCandidates(request)
   if #exact > 0 then
     local exactSet = {}
     for _, surf in ipairs(exact) do exactSet[surf] = true end
+    -- 颜文字联动（0.5.2 改位）：紧跟在流行语词条之后出（第 2~3 位），不再附末尾
+    -- （0.5.0 附末尾时，引擎候选一多就被挤出 20 条上限、真机根本看不到）
+    local faces = kaomojiFaces(input)
+    local function appendFaces()
+      local n = 0
+      for _, f in ipairs(faces) do
+        if n >= 2 or #items >= MAX_OUT then break end
+        if not exactSet[f] then
+          local dup = false
+          for _, it in ipairs(items) do if it.text == f then dup = true break end end
+          if not dup then
+            items[#items + 1] = { text = f, comment = "顔文字" }
+            n = n + 1
+          end
+        end
+      end
+    end
     if not hasAnchor then
-      -- 无让位锚点：插件候选直接置顶，其余引擎候选剔除同名深位副本
+      -- 无让位锚点：插件候选置顶，颜文字紧随其后，其余引擎候选剔除同名深位副本
       for _, surf in ipairs(exact) do
         items[#items + 1] = { text = surf, comment = COMMENT }
       end
+      appendFaces()
       for i = 0, #engine - 1 do
         if #items >= MAX_OUT then break end
         if not exactSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
     else
-      -- 有让位锚点：引擎原序输出，插件候选紧跟在第一个让位表记之后
+      -- 有让位锚点：引擎原序输出，插件候选+颜文字紧跟在第一个让位表记之后
       local inserted = false
       for i = 0, #engine - 1 do
         if #items >= MAX_OUT then break end
@@ -466,6 +484,7 @@ function plugin.transformCandidates(request)
           for _, surf in ipairs(exact) do
             items[#items + 1] = { text = surf, comment = COMMENT }
           end
+          appendFaces()
           inserted = true
         end
       end
@@ -473,20 +492,7 @@ function plugin.transformCandidates(request)
         for _, surf in ipairs(exact) do
           items[#items + 1] = { text = surf, comment = COMMENT }
         end
-      end
-    end
-    -- 颜文字联动（0.5.0）：流行语命中时在末尾顺带附 1~2 个颜文字
-    do
-      local faces = kaomojiFaces(input)
-      local added = 0
-      for _, f in ipairs(faces) do
-        if added >= 2 or #items >= MAX_OUT then break end
-        local dup = false
-        for _, it in ipairs(items) do if it.text == f then dup = true break end end
-        if not dup then
-          items[#items + 1] = { text = f, comment = "顔文字" }
-          added = added + 1
-        end
+        appendFaces()
       end
     end
     return { candidates = items }
