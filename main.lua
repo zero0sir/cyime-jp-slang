@@ -1,4 +1,4 @@
--- 日语流行语联想插件 v0.5.2（0.5.0 并入颜文字打字轨；0.5.1 补触发词；0.5.2 颜文字改位到流行语词条之后）
+-- 日语流行语联想插件 v0.5.3（0.5.3：按伊木反馈移除颜文字打字轨，恢复 0.4.0 行为；颜文字只走面板插件）
 -- 设计要点（经两轮 Gemini Neon 审计 + 真机实测后定稿）：
 --  1) 热路径首字节早退：输入首字节不是平假名的 0xE3 立刻返回，中文/英文输入零打扰。
 --  2) 存储（0.4.0 重构）：在线词库整表存单个 config 键 dictTsv；onLoad（IO 线程、
@@ -59,76 +59,6 @@ local FUZZY_BLOCK = {
   ["でんま"] = true,
   ["おんなざこ"] = true,
 }
-
--- [KAOMOJI-BEGIN] 由 kaomoji-panel/build_triggers.py 从面板词库 dict.json 生成，勿手改
--- 打字轨（v0.5.0 并入）：触发词 -> 颜文字（与流行顔文字面板插件同源，面板 v1.1.0 词库）
-local KAOMOJI = {
-  ["あいさつ"] = { "(՞•֊•՞)", "₍ᐢ..ᐢ₎⊹" },
-  ["あいしてる"] = { "(˶ᵔ ᵕ ᵔ˶)♡", "(⌯˃̶᷄ ⁻̫ ˂̶᷄⌯)" },
-  ["あせ"] = { "(;ŏ﹏ŏ)", "(・_・;)" },
-  ["あせる"] = { "(;ŏ﹏ŏ)", "(￣▽￣;)" },
-  ["ありがとう"] = { "(*_ _)ﾍﾟｺﾘ", "( *¯ ꒳¯*)ﾉｼ" },
-  ["いかり"] = { "(#｀皿´)", "(ง'̀-'́)ง" },
-  ["いただきます"] = { "(๑´ڡ`๑)" },
-  ["いぬ"] = { "₍ᐢ•ﻌ•ᐢ₎", "ฅ^•ﻌ•^ฅ", "(ᐡ • ﻌ • ᐡ)" },
-  ["いらいら"] = { "(#｀皿´)", "( ･̆⤙･̆ )" },
-  ["うさぎ"] = { "₍ᐢ•ﻌ•ᐢ₎", "(ᐢ • ˕ • ᐢ)" },
-  ["うれしい"] = { "(*ˊᵕˋ*)♡", "⸜( ´ ꒳ ` )⸝" },
-  ["おいしい"] = { "(๑´ڡ`๑)" },
-  ["おかえり"] = { "(՞•֊•՞)", "( *¯ ꒳¯*)ﾉｼ" },
-  ["おこ"] = { "( ｀Д´)", "(๑•̀д•́๑)" },
-  ["おこる"] = { "( ｀Д´)", "(๑•̀д•́๑)" },
-  ["おつかれ"] = { "₍ᐢ..ᐢ₎⊹", "( *¯ ꒳¯*)ﾉｼ" },
-  ["おはよう"] = { "(՞•֊•՞)", "₍ᐢ.ˬ.ᐢ₎" },
-  ["おめでとう"] = { "(๑•̀ㅂ•́)و✧", "(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧" },
-  ["おやすみ"] = { "(∪｡∪)｡｡｡zzZ", "(－ω－) zzZ", "(－_－) Zzz" },
-  ["かお"] = { "( ˶ˆᗜˆ˵ )", "₍ᐢ. .ᐢ₎" },
-  ["かおもじ"] = { "( ˶ˆᗜˆ˵ )", "ദ്ദി(˵ •̀ ᴗ - ˵ ) ✧", "( ᴗ ̫ ᴗ )" },
-  ["かなしい"] = { "( ´•̥̥̥ω•̥̥̥` )", "(ᗒᗣᗕ)՞" },
-  ["かわいい"] = { "( ˶ ᷇𖥦 ᷆ ˵ )", "(⁄ ⁄•⁄ω⁄•⁄ ⁄)" },
-  ["がっかり"] = { "(՞߹ - ߹՞)", "🫶( ; ; )" },
-  ["がんばって"] = { "(๑•̀ㅂ•́)و✧", "٩( 'ω' )و", "( •̀ᴗ•́ )و" },
-  ["がんばる"] = { "(๑•̀ㅂ•́)و✧", "٩( 'ω' )و", "( •̀ᴗ•́ )و" },
-  ["がんばれ"] = { "(๑•̀ㅂ•́)و✧", "٩( 'ω' )و", "( •̀ᴗ•́ )و" },
-  ["きゅん"] = { "(˶ᵔ ᵕ ᵔ˶)♡", "(˶ˊᵕˋ)੭♡" },
-  ["くさ"] = { "草", "ꉂ(ˊᗜˋ*)", "ꉂꉂ(ᵔᗜᵔ*)" },
-  ["くま"] = { "ʕ•ᴥ•ʔ", "ʕっ•ᴥ•ʔっ", "ʕ ꈍᴥꈍʔ" },
-  ["ごめん"] = { "(*_ _)ﾍﾟｺﾘ", "(ᴗ͈ˬᴗ͈)", "(;ŏ﹏ŏ)" },
-  ["ごめんなさい"] = { "(*_ _)ﾍﾟｺﾘ", "(ᴗ͈ˬᴗ͈)" },
-  ["しあわせ"] = { "٩(ˊᗜˋ*)و ✧", "(*ˊᵕˋ*)♡" },
-  ["しょんぼり"] = { "( ᵕ̩̩ㅅᵕ̩̩ )", "(⸝⸝o̴̶̷᷄ o̴̶̷̥᷅⸝⸝)" },
-  ["すき"] = { "(˶ᵔ ᵕ ᵔ˶)♡", "_(┐「ε:)_" },
-  ["たすけて"] = { "(;ŏ﹏ŏ)", "(；´Д｀)" },
-  ["ただいま"] = { "₍ᐢ.ˬ.ᐢ₎", "(｡･ω･)ﾉﾞ" },
-  ["だいすき"] = { "(˶ᵔ ᵕ ᵔ˶)♡", "(*´艸`*)" },
-  ["つかれた"] = { "(;ŏ﹏ŏ)", "(・_・;)" },
-  ["てれる"] = { "(⁄ ⁄•⁄ω⁄•⁄ ⁄)", "(〃▽〃)", "(〃ﾟ3ﾟ〃)" },
-  ["どきどき"] = { "(⌯˃̶᷄ ⁻̫ ˂̶᷄⌯)", "_(┐「ε:)_" },
-  ["どんまい"] = { "( ᵕᴗᵕ )", "(・_・;)" },
-  ["ないて"] = { "。°(°´ᯅ`°)°。", "( ´•̥̥̥ω•̥̥̥` )", "(ᗒᗣᗕ)՞" },
-  ["なき"] = { "。°(°´ᯅ`°)°。", "(´；ω；｀)" },
-  ["なみだ"] = { "( ´•̥̥̥ω•̥̥̥` )", "(*꒦ິ꒳꒦ີ)" },
-  ["にゃん"] = { "(=^･ω･^=)", "ฅ^•ﻌ•^ฅ", "(=^-ω-^=)" },
-  ["ねこ"] = { "(=^･ω･^=)", "ฅ^•ﻌ•^ฅ", "(=^-ω-^=)" },
-  ["ねたい"] = { "(∪｡∪)｡｡｡zzZ", "(－ω－) zzZ", "(¦3[▓▓]" },
-  ["ねむい"] = { "(∪｡∪)｡｡｡zzZ", "(－ω－) zzZ", "(－_－) Zzz" },
-  ["はずかしい"] = { "(⁄ ⁄•⁄ω⁄•⁄ ⁄)", "(〃▽〃)", "(〃ﾟ3ﾟ〃)" },
-  ["びっくり"] = { "Σ(ﾟДﾟ)", "Σ(･ω･ﾉ)ﾉ", "(๑°ㅁ°๑)‼" },
-  ["ぴえん"] = { "( ᵕ̩̩ㅅᵕ̩̩ )", "(՞߹ - ߹՞)", "。°(°´ᯅ`°)°。" },
-  ["ふぁいと"] = { "(๑•̀ㅂ•́)و✧", "٩( 'ω' )و", "( •̀ᴗ•́ )و" },
-  ["ぷんぷん"] = { "(`-´ )プン" },
-  ["ゆるして"] = { "(*_ _)ﾍﾟｺﾘ", "( ᵕᴗᵕ )" },
-  ["わくわく"] = { "(๑˃̵ᴗ˂̵)و", "( ˙꒳˙ᐢ )" },
-  ["わら"] = { "٩(ˊᗜˋ*)و ✧", "(ˊᗜˋ)" },
-  ["わらう"] = { "٩(ˊᗜˋ*)و ✧", "(*ˊᵕˋ*)♡", "٩(ˊᗜˋ*)و" },
-  ["わんわん"] = { "ʕ•ᴥ•ʔ", "(ᵔᴥᵔ)", "ʕっ•ᴥ•ʔっ" },
-}
-local function kaomojiFaces(input)
-  local v = KAOMOJI[input]
-  if v == nil then return {} end
-  return v
-end
--- [KAOMOJI-END]
 
 -- ---------- 工具 ----------
 
@@ -440,41 +370,23 @@ function plugin.transformCandidates(request)
   for _ in pairs(anchored) do hasAnchor = true break end
   -- 精确词条被引擎前三全部收录：插件无事可做，直接不干预
   -- （0.3.0 会穿透到前缀/纠错路：白扫一遍，还可能给打对的词塞猜测）
-  if #exact == 0 and hasAnchor and #kaomojiFaces(input) == 0 then return nil end
+  if #exact == 0 and hasAnchor then return nil end
 
   local items = {}
   if #exact > 0 then
     local exactSet = {}
     for _, surf in ipairs(exact) do exactSet[surf] = true end
-    -- 颜文字联动（0.5.2 改位）：紧跟在流行语词条之后出（第 2~3 位），不再附末尾
-    -- （0.5.0 附末尾时，引擎候选一多就被挤出 20 条上限、真机根本看不到）
-    local faces = kaomojiFaces(input)
-    local function appendFaces()
-      local n = 0
-      for _, f in ipairs(faces) do
-        if n >= 2 or #items >= MAX_OUT then break end
-        if not exactSet[f] then
-          local dup = false
-          for _, it in ipairs(items) do if it.text == f then dup = true break end end
-          if not dup then
-            items[#items + 1] = { text = f, comment = "顔文字" }
-            n = n + 1
-          end
-        end
-      end
-    end
     if not hasAnchor then
-      -- 无让位锚点：插件候选置顶，颜文字紧随其后，其余引擎候选剔除同名深位副本
+      -- 无让位锚点：插件候选直接置顶，其余引擎候选剔除同名深位副本
       for _, surf in ipairs(exact) do
         items[#items + 1] = { text = surf, comment = COMMENT }
       end
-      appendFaces()
       for i = 0, #engine - 1 do
         if #items >= MAX_OUT then break end
         if not exactSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
       end
     else
-      -- 有让位锚点：引擎原序输出，插件候选+颜文字紧跟在第一个让位表记之后
+      -- 有让位锚点：引擎原序输出，插件候选紧跟在第一个让位表记之后
       local inserted = false
       for i = 0, #engine - 1 do
         if #items >= MAX_OUT then break end
@@ -484,7 +396,6 @@ function plugin.transformCandidates(request)
           for _, surf in ipairs(exact) do
             items[#items + 1] = { text = surf, comment = COMMENT }
           end
-          appendFaces()
           inserted = true
         end
       end
@@ -492,30 +403,9 @@ function plugin.transformCandidates(request)
         for _, surf in ipairs(exact) do
           items[#items + 1] = { text = surf, comment = COMMENT }
         end
-        appendFaces()
       end
     end
     return { candidates = items }
-  end
-
-  -- 1.5) 颜文字单独命中：无流行语精确命中时，引擎前两名之后出颜文字，绝不抢首位
-  do
-    local faces = kaomojiFaces(input)
-    if #faces > 0 and #engine >= 1 then
-      local items = {}
-      local head = math.min(2, #engine)
-      for i = 0, head - 1 do items[#items + 1] = { engine_index = i } end
-      local faceSet = {}
-      for _, f in ipairs(faces) do
-        faceSet[f] = true
-        items[#items + 1] = { text = f, comment = "顔文字" }
-      end
-      for i = head, #engine - 1 do
-        if #items >= MAX_OUT then break end
-        if not faceSet[engine[i + 1].text] then items[#items + 1] = { engine_index = i } end
-      end
-      return { candidates = items }
-    end
   end
 
   -- 2) 前缀联想：守卫（纯假名、2~4 字）+ 插在引擎前两名之后
